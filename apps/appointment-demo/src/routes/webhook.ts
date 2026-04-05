@@ -8,16 +8,74 @@ import { safeLog } from '../middleware/hipaa.js';
 /**
  * Voice provider webhook routes.
  *
- * Vapi sends POST requests to the server URL configured on the assistant.
- * The server responds with tool call results and assistant configuration.
- *
- * This handler also supports a simplified Twilio-compatible webhook path
- * for basic IVR status callbacks.
+ * Supports multiple providers:
+ * - **Retell** (primary) — `/webhook/retell` for Custom LLM and tool execution
+ * - **Vapi** — `/webhook/vapi` for assistant config and function calls
+ * - **Twilio** — `/webhook/twilio/status` for IVR status callbacks
  */
 export function webhookRouter(calendar: CalendarService, config: Env): Router {
   const router = Router();
 
-  // ── Vapi server URL handler ──────────────────────────────────────
+  // ── Retell Custom LLM webhook ───────────────────────────────────
+
+  /**
+   * Retell sends POST requests to this endpoint during a call. Each request
+   * contains the interaction type and, for tool calls, the function name
+   * and arguments. We respond with either:
+   * - A "response" containing the assistant's next utterance (for Custom LLM mode)
+   * - A tool call result (for Retell's built-in LLM with server-side tools)
+   */
+  router.post('/retell', (req: Request, res: Response) => {
+    const body = req.body;
+    const interactionType = body.interaction_type;
+
+    safeLog.info(`Retell webhook: ${interactionType}`);
+
+    switch (interactionType) {
+      // Retell agent calls our tool functions
+      case 'tool_call':
+        return handleRetellToolCall(res, calendar, body);
+
+      // Call lifecycle events
+      case 'call_details':
+        safeLog.info('Retell call started');
+        return res.json({});
+
+      // Ping / health check from Retell
+      case 'ping':
+        return res.json({});
+
+      default:
+        return res.json({});
+    }
+  });
+
+  /**
+   * Retell agent configuration endpoint.
+   * When creating a Retell agent via their API/dashboard, point the
+   * "webhook_url" here. This returns the tool definitions the agent can use.
+   *
+   * In practice, Retell agents are configured in the Retell dashboard with:
+   * - LLM + system prompt set in the agent config
+   * - Tools defined either in dashboard or via this endpoint
+   * - webhook_url pointing to /webhook/retell for runtime tool execution
+   *
+   * This endpoint provides the tool definitions and prompt for reference
+   * and for programmatic agent creation via Retell's API.
+   */
+  router.get('/retell/agent-config', (_req: Request, res: Response) => {
+    res.json({
+      system_prompt: buildSystemPrompt(config.CLINIC_NAME),
+      tools: assistantTools.map((t) => ({
+        type: 'function',
+        function: t.function,
+      })),
+      first_message: `Thank you for calling ${config.CLINIC_NAME}. How can I help you today?`,
+      webhook_url: `${config.WEBHOOK_BASE_URL}/webhook/retell`,
+    });
+  });
+
+  // ── Vapi server URL handler ─────────────────────────────────────
 
   router.post('/vapi', (req: Request, res: Response) => {
     const { message } = req.body;
@@ -30,16 +88,18 @@ export function webhookRouter(calendar: CalendarService, config: Env): Router {
 
     switch (message.type) {
       case 'assistant-request':
-        return handleAssistantRequest(res, config);
+        return handleVapiAssistantRequest(res, config);
 
       case 'function-call':
-        return handleFunctionCall(res, calendar, message);
+        return handleVapiFunctionCall(res, calendar, message);
 
       case 'status-update':
-        return handleStatusUpdate(res, message);
+        safeLog.info(`Call status: ${message.status}`);
+        return res.json({});
 
       case 'end-of-call-report':
-        return handleEndOfCall(res, message);
+        safeLog.info('Call ended', { reason: message.endedReason });
+        return res.json({});
 
       default:
         return res.json({});
@@ -59,14 +119,110 @@ export function webhookRouter(calendar: CalendarService, config: Env): Router {
   return router;
 }
 
-// ── Handler functions ────────────────────────────────────────────────
+// ── Shared tool execution ───────────────────────────────────────────
 
 /**
- * Responds to Vapi's assistant-request with the full assistant config.
- * This is sent when a new call starts and Vapi needs to know which LLM,
- * voice, and tools to use.
+ * Execute a tool call against the CalendarService.
+ * Provider-agnostic — used by both Retell and Vapi handlers.
  */
-function handleAssistantRequest(res: Response, config: Env) {
+export function executeToolCall(
+  calendar: CalendarService,
+  name: string,
+  parameters: Record<string, string>,
+): unknown {
+  switch (name) {
+    case 'check_availability': {
+      const slots = calendar.getAvailableSlots({
+        date: parameters.date,
+        provider: parameters.provider,
+        specialty: parameters.specialty,
+      });
+      return formatAvailabilityResult(slots);
+    }
+
+    case 'book_appointment': {
+      const booking = calendar.bookAppointment({
+        slotId: parameters.slotId,
+        patientFirstName: parameters.patientFirstName,
+        patientDateOfBirth: parameters.patientDateOfBirth,
+        reasonForVisit: parameters.reasonForVisit,
+      });
+
+      if (typeof booking === 'string') {
+        return { success: false, error: booking };
+      }
+
+      const slot = calendar.getSlot(booking.slotId);
+      return {
+        success: true,
+        appointmentId: booking.id,
+        provider: slot?.provider,
+        date: slot?.date,
+        time: slot?.startTime,
+        patientFirstName: booking.patientFirstName,
+        reasonForVisit: booking.reasonForVisit,
+      };
+    }
+
+    case 'confirm_appointment': {
+      const confirmation = calendar.confirmAppointment(parameters.appointmentId);
+      if (typeof confirmation === 'string') {
+        return { success: false, error: confirmation };
+      }
+
+      const slot = calendar.getSlot(confirmation.slotId);
+      return {
+        success: true,
+        appointmentId: confirmation.id,
+        confirmed: true,
+        provider: slot?.provider,
+        date: slot?.date,
+        time: slot?.startTime,
+      };
+    }
+
+    case 'cancel_appointment': {
+      const cancelResult = calendar.cancelAppointment(parameters.appointmentId);
+      return {
+        success: !cancelResult.includes('not found'),
+        message: cancelResult,
+      };
+    }
+
+    default:
+      return { error: `Unknown function: ${name}` };
+  }
+}
+
+// ── Retell handlers ─────────────────────────────────────────────────
+
+function handleRetellToolCall(
+  res: Response,
+  calendar: CalendarService,
+  body: {
+    tool_call_list?: Array<{
+      id: string;
+      function: { name: string; arguments: string };
+    }>;
+  },
+) {
+  const toolCalls = body.tool_call_list ?? [];
+  const results = toolCalls.map((tc) => {
+    const args = JSON.parse(tc.function.arguments);
+    safeLog.info(`Retell tool call: ${tc.function.name}`);
+    const result = executeToolCall(calendar, tc.function.name, args);
+    return {
+      id: tc.id,
+      content: JSON.stringify(result),
+    };
+  });
+
+  res.json({ tool_call_result: results });
+}
+
+// ── Vapi handlers ───────────────────────────────────────────────────
+
+function handleVapiAssistantRequest(res: Response, config: Env) {
   res.json({
     assistant: {
       model: {
@@ -91,89 +247,14 @@ function handleAssistantRequest(res: Response, config: Env) {
   });
 }
 
-/**
- * Executes a tool/function call from the LLM against the CalendarService
- * and returns the result so Vapi can feed it back to the model.
- */
-function handleFunctionCall(
+function handleVapiFunctionCall(
   res: Response,
   calendar: CalendarService,
   message: { functionCall: { name: string; parameters: Record<string, string> } },
 ) {
   const { name, parameters } = message.functionCall;
-  safeLog.info(`Function call: ${name}`);
-
-  let result: unknown;
-
-  switch (name) {
-    case 'check_availability': {
-      const slots = calendar.getAvailableSlots({
-        date: parameters.date,
-        provider: parameters.provider,
-        specialty: parameters.specialty,
-      });
-
-      // Return a compact summary the LLM can read aloud
-      result = formatAvailabilityResult(slots);
-      break;
-    }
-
-    case 'book_appointment': {
-      const booking = calendar.bookAppointment({
-        slotId: parameters.slotId,
-        patientFirstName: parameters.patientFirstName,
-        patientDateOfBirth: parameters.patientDateOfBirth,
-        reasonForVisit: parameters.reasonForVisit,
-      });
-
-      if (typeof booking === 'string') {
-        result = { success: false, error: booking };
-      } else {
-        const slot = calendar.getSlot(booking.slotId);
-        result = {
-          success: true,
-          appointmentId: booking.id,
-          provider: slot?.provider,
-          date: slot?.date,
-          time: slot?.startTime,
-          patientFirstName: booking.patientFirstName,
-          reasonForVisit: booking.reasonForVisit,
-        };
-      }
-      break;
-    }
-
-    case 'confirm_appointment': {
-      const confirmation = calendar.confirmAppointment(parameters.appointmentId);
-      if (typeof confirmation === 'string') {
-        result = { success: false, error: confirmation };
-      } else {
-        const slot = calendar.getSlot(confirmation.slotId);
-        result = {
-          success: true,
-          appointmentId: confirmation.id,
-          confirmed: true,
-          provider: slot?.provider,
-          date: slot?.date,
-          time: slot?.startTime,
-        };
-      }
-      break;
-    }
-
-    case 'cancel_appointment': {
-      const cancelResult = calendar.cancelAppointment(parameters.appointmentId);
-      result = {
-        success: !cancelResult.includes('not found'),
-        message: cancelResult,
-      };
-      break;
-    }
-
-    default:
-      result = { error: `Unknown function: ${name}` };
-  }
-
+  safeLog.info(`Vapi function call: ${name}`);
+  const result = executeToolCall(calendar, name, parameters);
   res.json({ result: JSON.stringify(result) });
 }
 
@@ -187,10 +268,8 @@ function formatAvailabilityResult(slots: TimeSlot[]) {
     };
   }
 
-  // Group by date for cleaner presentation
   const byDate: Record<string, { slotId: string; time: string; provider: string }[]> = {};
   for (const slot of slots.slice(0, 9)) {
-    // Limit to 9 to keep response manageable
     if (!byDate[slot.date]) byDate[slot.date] = [];
     byDate[slot.date].push({
       slotId: slot.id,
@@ -205,17 +284,4 @@ function formatAvailabilityResult(slots: TimeSlot[]) {
     showing: Math.min(slots.length, 9),
     slotsByDate: byDate,
   };
-}
-
-function handleStatusUpdate(res: Response, message: { status: string; callId?: string }) {
-  safeLog.info(`Call status: ${message.status}`);
-  res.json({});
-}
-
-function handleEndOfCall(res: Response, message: { endedReason?: string; summary?: string }) {
-  safeLog.info('Call ended', {
-    reason: message.endedReason,
-    // Do NOT log transcript — may contain PHI
-  });
-  res.json({});
 }

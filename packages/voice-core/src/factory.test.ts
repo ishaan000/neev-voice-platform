@@ -20,10 +20,12 @@ describe('createVoiceProvider', () => {
     expect(provider.name).toBe('vapi');
   });
 
-  it('throws for retell (not yet implemented)', () => {
-    expect(() =>
-      createVoiceProvider({ provider: 'retell', apiKey: 'test' }),
-    ).toThrow('not yet implemented');
+  it('creates a Retell provider', () => {
+    const provider = createVoiceProvider({
+      provider: 'retell',
+      apiKey: 'test-key',
+    });
+    expect(provider.name).toBe('retell');
   });
 
   it('throws for unknown provider', () => {

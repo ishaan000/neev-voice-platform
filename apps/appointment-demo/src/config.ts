@@ -4,8 +4,8 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().default(3000),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
 
-  // Voice provider
-  VOICE_PROVIDER: z.enum(['twilio', 'vapi', 'retell']).default('vapi'),
+  // Voice provider (retell is primary)
+  VOICE_PROVIDER: z.enum(['twilio', 'vapi', 'retell']).default('retell'),
   VOICE_API_KEY: z.string().min(1),
   VOICE_API_SECRET: z.string().optional(),
   VOICE_ACCOUNT_ID: z.string().optional(),
@@ -17,7 +17,10 @@ const EnvSchema = z.object({
   // Phone numbers
   FROM_PHONE_NUMBER: z.string().min(1),
 
-  // LLM (for conversation — used by Vapi server-side)
+  // Retell agent ID (created in Retell dashboard or via API)
+  RETELL_AGENT_ID: z.string().optional(),
+
+  // LLM (for conversation — used by Vapi/Retell server-side)
   LLM_MODEL: z.string().default('gpt-4o'),
 
   // Demo settings
