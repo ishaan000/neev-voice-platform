@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type Express } from 'express';
 import { createVoiceProvider } from '@neev/voice-core';
 import { loadConfig } from './config.js';
 import { webhookRouter } from './routes/webhook.js';
@@ -13,7 +13,7 @@ const provider = createVoiceProvider({
   accountId: config.VOICE_ACCOUNT_ID,
 });
 
-const app = express();
+const app: Express = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

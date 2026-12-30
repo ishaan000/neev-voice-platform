@@ -16,16 +16,17 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "lint": "eslint src/",
-    "test": "vitest run",
+    "test": "vitest run --root ../.. packages/voice-core",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "twilio": "^5.0.0",
-    "zod": "^3.23.0"
+    "twilio": "^5.13.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   }
 }
